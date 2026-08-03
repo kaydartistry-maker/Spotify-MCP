@@ -4,7 +4,7 @@ Claude based let claude create Playlist and choose your music via Spotify
 
 *For Cloudflare Workers + Claude MCP Integration*
 
-Last updated: March 8, 2026
+Last updated: August 3, 2026
 
 ---
 
@@ -164,6 +164,19 @@ wrangler deploy
 - Update all playlist item endpoints: `/playlists/{id}/tracks` â†’ `/playlists/{id}/items`
 - This applies to: add tracks, remove tracks, get playlist tracks, reorder items
 
+### get_playlists crashes / get_playlist_tracks returns rows with only added_at:
+
+- The Feb 2026 rename went deeper than the endpoint. Two more things moved:
+  - the row wrapper key: `row.track` â†’ `row.item`
+  - the playlist count: `p.tracks.total` â†’ `p.items.total`
+- Both fail **silently** â€” Spotify returns a clean 200 and the old code either crashes on undefined (`tracks.total`) or quietly drops the track data from every row
+- The code below reads the new keys first with the old ones as fallback (`rowMedia()` helper) â€” fixed August 3, 2026, confirmed live
+
+### Worker output doesn't match this code:
+
+- If your deployed worker's responses have a different shape than this code produces, your deployed `src/index.js` has drifted from this README
+- This README is canon â€” redeploy from it: paste Part 6 into `src/index.js` and `wrangler deploy`
+
 ### Scopes missing:
 
 - Go to [spotify.com/account/apps](http://spotify.com/account/apps) â†’ Remove access for your app
@@ -181,6 +194,17 @@ Create `src/index.js` with this code:
 ```jsx
 // Spotify MCP Worker for Cloudflare
 // Full OAuth + MCP implementation
+//
+// Patched Aug 3 2026. The Feb 2026 /tracks -> /items rename went through THREE
+// places, not one, and only the first was ever caught -- because it is the only
+// one that fails loudly:
+//   1. the endpoint            tracks      -> items           (fixed Mar 2026)
+//   2. the row wrapper key     row.track   -> row.item        (fixed here)
+//   3. the playlist count      p.tracks.total -> p.items.total  (fixed here)
+// 2 and 3 both return a clean 200 and then fail on undefined, so they only show
+// up in the tools nobody calls day to day: get_playlists and get_playlist_tracks.
+// Verified live Aug 3 2026: get_playlists crashed on tracks.total, and playlist
+// rows came back holding only added_at with the track silently gone.
 
 const SCOPES = [
   "user-read-playback-state",
@@ -259,6 +283,24 @@ async function spotifyFetch(env, endpoint, options = {}) {
   return text ? JSON.parse(text) : { success: true };
 }
 
+// Pull the playable object out of a playlist / history row.
+// The tracks -> items rename moved the wrapper key too, so a row that used
+// to be { added_at, track } is now { added_at, item }. Read item first, keep track
+// as a fallback for older responses, and accept a bare object just in case.
+function rowMedia(row) {
+  if (!row) return null;
+  return row.item ?? row.track ?? (row.name ? row : null);
+}
+
+// artists[0].name appears in four handlers and throws on any track with an empty
+// artists array. One safe helper, and it lists every artist instead of just the first.
+function artistNames(media) {
+  return (media && Array.isArray(media.artists) ? media.artists : [])
+    .map(a => a && a.name)
+    .filter(Boolean)
+    .join(", ") || null;
+}
+
 const TOOLS = [
   { name: "spotify_now_playing", description: "Get currently playing track", inputSchema: { type: "object", properties: {} } },
   { name: "spotify_play", description: "Start/resume playback", inputSchema: { type: "object", properties: { track_uri: { type: "string" }, playlist_uri: { type: "string" }, device_id: { type: "string" } } } },
@@ -286,8 +328,8 @@ async function handleTool(name, args, env) {
       return {
         playing: data.is_playing,
         track: data.item.name,
-        artist: data.item.artists.map(a => a.name).join(", "),
-        album: data.item.album.name,
+        artist: artistNames(data.item),
+        album: data.item.album && data.item.album.name,
         progress_ms: data.progress_ms,
         duration_ms: data.item.duration_ms,
         uri: data.item.uri
@@ -326,17 +368,20 @@ async function handleTool(name, args, env) {
 
     case "spotify_recently_played": {
       const data = await spotifyFetch(env, `/me/player/recently-played?limit=${args.limit || 20}`);
-      return data.items.map(i => ({ track: i.track.name, artist: i.track.artists[0].name, played_at: i.played_at, uri: i.track.uri }));
+      return (data.items || [])
+        .map(i => ({ row: i, media: rowMedia(i) }))
+        .filter(x => x.media)
+        .map(x => ({ track: x.media.name, artist: artistNames(x.media), played_at: x.row.played_at, uri: x.media.uri }));
     }
 
     case "spotify_top_tracks": {
       const data = await spotifyFetch(env, `/me/top/tracks?time_range=${args.time_range || "medium_term"}&limit=${args.limit || 20}`);
-      return data.items.map(t => ({ name: t.name, artist: t.artists[0].name, uri: t.uri }));
+      return (data.items || []).filter(Boolean).map(t => ({ name: t.name, artist: artistNames(t), uri: t.uri }));
     }
 
     case "spotify_top_artists": {
       const data = await spotifyFetch(env, `/me/top/artists?time_range=${args.time_range || "medium_term"}&limit=${args.limit || 20}`);
-      return data.items.map(a => ({ name: a.name, genres: a.genres, uri: a.uri, id: a.id }));
+      return (data.items || []).filter(Boolean).map(a => ({ name: a.name, genres: a.genres, uri: a.uri, id: a.id }));
     }
 
     case "spotify_get_recommendations": {
@@ -346,17 +391,29 @@ async function handleTool(name, args, env) {
       if (args.seed_genres?.length) params.set("seed_genres", args.seed_genres.join(","));
       params.set("limit", args.limit || 20);
       const data = await spotifyFetch(env, `/recommendations?${params}`);
-      return data.tracks.map(t => ({ name: t.name, artist: t.artists[0].name, uri: t.uri, id: t.id }));
+      return (data.tracks || []).filter(Boolean).map(t => ({ name: t.name, artist: artistNames(t), uri: t.uri, id: t.id }));
     }
 
     case "spotify_get_playlists": {
+      // FIX: p.tracks.total. A raw playlist object has NO `tracks` key any more --
+      // the count moved to items.total with the same Feb 2026 rename. One missing
+      // field used to take down the whole page, so guard it as well as move it.
       const data = await spotifyFetch(env, `/me/playlists?limit=${args.limit || 20}&offset=${args.offset || 0}`);
-      return data.items.map(p => ({ name: p.name, id: p.id, tracks: p.tracks.total, uri: p.uri }));
+      return (data.items || [])
+        .filter(Boolean)
+        .map(p => ({ name: p.name, id: p.id, tracks: p.items?.total ?? p.tracks?.total ?? null, uri: p.uri }));
     }
 
     case "spotify_get_playlist_tracks": {
+      // Endpoint stays /items -- that is the Mar 2026 fix, do not revert it.
+      // FIX: the wrapper key moved with the endpoint, i.track -> i.item, so this
+      // was getting a clean 200 and then dying on i.track.name. rowMedia handles
+      // both, and a local or unavailable row is skipped instead of crashing the call.
       const data = await spotifyFetch(env, `/playlists/${args.playlist_id}/items?limit=${args.limit || 50}&offset=${args.offset || 0}`);
-      return data.items.map(i => ({ track: i.track.name, artist: i.track.artists[0].name, uri: i.track.uri }));
+      return (data.items || [])
+        .map(rowMedia)
+        .filter(Boolean)
+        .map(m => ({ track: m.name, artist: artistNames(m), uri: m.uri }));
     }
 
     case "spotify_create_playlist": {
@@ -364,7 +421,7 @@ async function handleTool(name, args, env) {
         method: "POST",
         body: JSON.stringify({ name: args.name, description: args.description || "", public: args.public || false })
       });
-      return { id: data.id, name: data.name, url: data.external_urls.spotify };
+      return { id: data.id, name: data.name, url: data.external_urls?.spotify ?? null };
     }
 
     case "spotify_add_tracks": {
@@ -487,3 +544,5 @@ export default {
 *Built by Kay + Saint + Tyson after 72+ hours of debugging.*
 
 *Update March 8, 2026: Jace identified the fix â€” Spotify changed `/tracks` to `/items` in February 2026. Confirmed working.*
+
+*Update August 3, 2026: The February rename moved two more things â€” the row wrapper key (`row.track` â†’ `row.item`) and the playlist count (`tracks.total` â†’ `items.total`). Both failed silently with a clean 200, so they hid in the two tools nobody calls day to day: `get_playlists` and `get_playlist_tracks`. Found on a sister fork, confirmed live against the deployed jukebox, read handlers patched with safe fallbacks.*
